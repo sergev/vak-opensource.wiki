@@ -1,0 +1,301 @@
+This guide builds a C cross-compiler for the Texas Instruments MSP430
+microcontrollers on a Mac (Apple Silicon, macOS). You end up with
+<code>msp430-elf-gcc</code>, the assembler, the linker and a small C library, all
+installed in <code>~/.local/bin</code>.
+
+It was tested in October 2026 with binutils 2.47, GCC 16.2.0, newlib 4.6.0
+and macOS 27. Expect about 30–40 minutes of build time on an 8-core machine.
+The build trees need about 5.5 GB of disk.
+
+== 1. What you are building, and why there are four steps ==
+
+A ''cross-compiler'' runs on your Mac but produces code for another CPU, here
+the MSP430. The target name is '''<code>msp430-elf</code>''', and every tool gets it as a
+prefix: <code>msp430-elf-gcc</code>, <code>msp430-elf-ld</code> and so on.
+
+A working toolchain has three parts:
+
+{| class="wikitable"
+! Part !! Package !! What it gives you
+|-
+| Assembler, linker, binary tools || '''binutils''' || <code>msp430-elf-as</code>, <code>-ld</code>, <code>-objdump</code>, <code>-size</code>, …
+|-
+| Compiler || '''GCC''' || <code>msp430-elf-gcc</code>, plus <code>libgcc</code> (helper routines)
+|-
+| C library || '''newlib''' (and its '''libgloss''') || <code>printf</code>, <code>strcpy</code>, <code>malloc</code>, startup code, linker scripts
+|}
+
+They depend on each other in a circle: GCC needs the C library's headers, and
+the C library must be compiled by GCC. You break the circle by building GCC
+twice:
+
+# '''binutils'''
+# '''GCC, stage 1''': a bare C compiler that needs no C library
+# '''newlib''', compiled by the stage-1 GCC
+# '''GCC, final''': rebuilt so that it knows about newlib
+
+All four install into the same place (the ''prefix''). Each later step finds
+the earlier ones there.
+
+== 2. Prepare ==
+
+=== Tools and libraries ===
+
+You need the Xcode command-line tools (they provide <code>clang</code>, <code>make</code> and the
+macOS SDK) and Homebrew:
+
+<pre>
+xcode-select --install       # skip if already installed
+brew install gmp mpfr libmpc
+</pre>
+
+GMP, MPFR and MPC are maths libraries that GCC itself uses at compile time.
+
+'''Optional:''' <code>brew install texinfo</code>. It provides <code>makeinfo</code>, which builds the
+manuals. Without it the build fails, unless you pass <code>MAKEINFO=true</code> as shown
+below, which skips the manuals.
+
+=== Directories and variables ===
+
+Use one working directory for sources and builds. Never build inside a source
+tree: GCC refuses to, and the others misbehave. Set these variables in the
+terminal you build in; every command below uses them:
+
+<pre>
+export WORK=~/msp430-gcc           # sources and build trees
+export PREFIX=~/.local             # where the toolchain is installed
+export PATH=$PREFIX/bin:$PATH      # so later steps find earlier tools
+export BREW=/opt/homebrew/opt      # where Homebrew keeps gmp/mpfr/libmpc
+mkdir -p $WORK && cd $WORK
+</pre>
+
+The tools land in <code>$PREFIX/bin</code>. Make sure that directory is in your <code>PATH</code>
+permanently too (add the <code>export PATH</code> line to <code>~/.zshrc</code> or <code>~/.bash_profile</code>).
+
+== 3. Download the sources ==
+
+<pre>
+cd $WORK
+curl -LO https://ftp.gnu.org/gnu/binutils/binutils-2.47.tar.xz
+curl -LO https://ftp.gnu.org/gnu/gcc/gcc-16.2.0/gcc-16.2.0.tar.xz
+curl -LO https://sourceware.org/pub/newlib/newlib-4.6.0.20260123.tar.gz
+for f in *.tar.*; do tar xf $f; done
+</pre>
+
+To use newer versions, look at the directory listings at
+https://ftp.gnu.org/gnu/binutils/, https://ftp.gnu.org/gnu/gcc/ and
+https://sourceware.org/pub/newlib/, then adjust the names everywhere below.
+
+== 4. Step 1: binutils ==
+
+<pre>
+mkdir -p $WORK/build-binutils && cd $WORK/build-binutils
+../binutils-2.47/configure --target=msp430-elf --prefix=$PREFIX \
+    --disable-nls --disable-werror --disable-gdb --disable-sim --disable-gprofng
+make -j8
+make install
+</pre>
+
+{| class="wikitable"
+! Option !! Meaning
+|-
+| <code>--target=msp430-elf</code> || Build tools for the MSP430
+|-
+| <code>--prefix=$PREFIX</code> || Install into <code>$PREFIX/bin</code>, <code>$PREFIX/msp430-elf</code>, …
+|-
+| <code>--disable-nls</code> || No translated messages; English only, faster build
+|-
+| <code>--disable-werror</code> || Do not stop on compiler warnings (new compilers warn more)
+|-
+| <code>--disable-gdb --disable-sim --disable-gprofng</code> || Skip the debugger, simulator and profiler, which are not needed
+|}
+
+<code>-j8</code> runs 8 compile jobs in parallel. Use your number of CPU cores
+(<code>sysctl -n hw.ncpu</code>).
+
+Check it: <code>msp430-elf-as --version</code> should print the version.
+
+== 5. Step 2: GCC, stage 1 ==
+
+<pre>
+mkdir -p $WORK/build-gcc1 && cd $WORK/build-gcc1
+../gcc-16.2.0/configure --target=msp430-elf --prefix=$PREFIX \
+    --enable-languages=c --without-headers --with-newlib \
+    --with-system-zlib --disable-nls --disable-shared --disable-threads \
+    --disable-libssp --disable-libquadmath --disable-libgomp \
+    --with-gmp=$BREW/gmp --with-mpfr=$BREW/mpfr --with-mpc=$BREW/libmpc \
+    MAKEINFO=true
+make -j8 all-gcc all-target-libgcc MAKEINFO=true
+make install-gcc install-target-libgcc MAKEINFO=true
+</pre>
+
+{| class="wikitable"
+! Option !! Meaning
+|-
+| <code>--enable-languages=c</code> || C only. C++ does not build for MSP430 (see [[#9. Problems you may hit|§9]])
+|-
+| <code>--without-headers</code> || There is no C library yet; don't look for its headers
+|-
+| <code>--with-newlib</code> || The C library will be newlib
+|-
+| <code>--with-system-zlib</code> || Use macOS's zlib. GCC's bundled copy does not compile with recent macOS SDKs
+|-
+| <code>--disable-shared --disable-threads</code> || A microcontroller has no shared libraries and no threads
+|-
+| <code>--disable-libssp/-libquadmath/-libgomp</code> || Skip runtime libraries that make no sense on the MSP430
+|-
+| <code>--with-gmp/-mpfr/-mpc</code> || Where Homebrew put the maths libraries
+|-
+| <code>MAKEINFO=true</code> || Skip the manuals if <code>makeinfo</code> is missing
+|}
+
+<code>all-gcc all-target-libgcc</code> builds only the compiler and its helper library.
+A full <code>make</code> would fail at this stage, because the rest needs a C library.
+
+Check it: <code>msp430-elf-gcc --version</code>.
+
+== 6. Step 3: newlib ==
+
+<pre>
+mkdir -p $WORK/build-newlib && cd $WORK/build-newlib
+../newlib-4.6.0.20260123/configure --target=msp430-elf --prefix=$PREFIX \
+    --disable-newlib-supplied-syscalls --enable-newlib-reent-small \
+    --disable-newlib-fseek-optimization --disable-newlib-wide-orient \
+    --enable-newlib-nano-formatted-io --disable-newlib-io-float \
+    --enable-newlib-nano-malloc --disable-newlib-unbuf-stream-opt \
+    --enable-lite-exit --enable-newlib-global-atexit --disable-nls
+make -j8 MAKEINFO=true
+make install MAKEINFO=true
+</pre>
+
+These are the options TI uses for its own MSP430 toolchain. Together they
+make the library as small as possible, since the chips have only kilobytes of
+memory. The most noticeable effects:
+
+* <code>--enable-newlib-nano-formatted-io</code>: a compact <code>printf</code>.
+* <code>--disable-newlib-io-float</code>: no floating point in <code>printf</code>/<code>scanf</code>; <code>%f</code>, <code>%e</code> and <code>%g</code> don't work. If you need them, rebuild newlib without this option and link with <code>-u _printf_float</code> (several KB of extra code).
+* <code>--enable-newlib-nano-malloc</code>: a small, simple <code>malloc</code>.
+* <code>--enable-lite-exit</code>: a smaller <code>exit()</code>.
+
+The build compiles the library once per ''multilib'' (CPU and memory-model
+variant, see [[#8. Test it|§8]]), so it takes a while.
+
+== 7. Step 4: GCC, final ==
+
+The same as stage 1, minus <code>--without-headers</code>, in a fresh build directory:
+
+<pre>
+mkdir -p $WORK/build-gcc2 && cd $WORK/build-gcc2
+../gcc-16.2.0/configure --target=msp430-elf --prefix=$PREFIX \
+    --enable-languages=c --with-newlib \
+    --with-system-zlib --disable-nls --disable-shared --disable-threads \
+    --disable-libssp --disable-libquadmath --disable-libgomp \
+    --with-gmp=$BREW/gmp --with-mpfr=$BREW/mpfr --with-mpc=$BREW/libmpc \
+    MAKEINFO=true
+make -j8 MAKEINFO=true
+make install MAKEINFO=true
+</pre>
+
+This overwrites the stage-1 compiler with the final one.
+
+During <code>make</code> you may see <code>clang++: error: unsupported option '-print-multi-os-directory'</code>.
+That is a harmless probe; ignore it. A real failure stops the build with
+<code>*** [...] Error</code> and a non-zero exit status.
+
+== 8. Test it ==
+
+Write a small program, <code>t.c</code>:
+
+<pre>
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    char buf[16];
+    strcpy(buf, "hello");
+    printf("%s %d\n", buf, (int)sizeof(int));
+    return 0;
+}
+</pre>
+
+Compiling (<code>-c</code>, <code>-S</code>) needs no extra options:
+
+<pre>
+msp430-elf-gcc -O2 -c t.c            # object file t.o
+msp430-elf-gcc -O2 -S t.c            # assembly listing t.s
+</pre>
+
+'''Linking needs a linker script''', which describes the chip's memory map.
+newlib installed two generic ones for the simulator:
+
+<pre>
+msp430-elf-gcc -O2 t.c -T msp430-sim.ld -o t.elf                 # MSP430X, small model
+msp430-elf-gcc -O2 -mlarge t.c -T msp430xl-sim.ld -o t.elf       # MSP430X, large model
+msp430-elf-gcc -O2 -mcpu=msp430 t.c -T msp430-sim.ld -o t.elf    # original MSP430
+msp430-elf-size t.elf
+</pre>
+
+The <code>-mcpu</code>/<code>-mlarge</code> options pick the ''multilib'', the library variant
+compiled for that CPU and memory model. <code>msp430-elf-gcc -print-multi-lib</code>
+lists them all:
+
+{| class="wikitable"
+! Options !! CPU !! Pointers / code reach
+|-
+| ''(none)'' || MSP430X || 16-bit, 64 KB
+|-
+| <code>-mcpu=msp430</code> || original MSP430 (no 430X instructions) || 16-bit, 64 KB
+|-
+| <code>-mlarge</code> || MSP430X || 20-bit, 1 MB
+|}
+
+The linker may warn <code>LOAD segment with RWX permissions</code>. That is normal for
+these simple scripts.
+
+== 9. Problems you may hit ==
+
+'''<code>undefined reference to 'end'</code>''' when linking without <code>-T</code>. There is no
+default memory map, so pass a linker script (see [[#8. Test it|§8]]).
+
+'''<code>cannot open linker script file msp430f5529.ld</code>''' or <code>could not locate MCU data file 'devices.csv'</code>
+when you use <code>-mmcu=&lt;chip&gt;</code>. The per-chip linker scripts and headers
+(<code>msp430.h</code>, <code>msp430f5529.ld</code>, …) are not part of GCC. They are in TI's free
+"MSP430 GCC support files" archive, from the MSP430-GCC-OPENSOURCE page on
+ti.com. Unpack it and add <code>-I&lt;dir&gt;/include -L&lt;dir&gt;/include</code> to the command line.
+
+'''<code>makeinfo is missing</code> / <code>porting.info Error 127</code>.''' Add <code>MAKEINFO=true</code> to
+the <code>make</code> command, or <code>brew install texinfo</code>.
+
+'''<code>error: expected identifier or '('</code> in macOS's <code>_stdio.h</code>, while building <code>zlib</code>.'''
+GCC's bundled zlib clashes with new macOS SDKs. Configure GCC with
+<code>--with-system-zlib</code>.
+
+'''<code>internal compiler error: in extract_constrain_insn</code> in <code>fs_path.cc</code>.''' You
+enabled C++ (<code>--enable-languages=c,c++</code>). The MSP430 code generator crashes
+while compiling the C++ library. This happens with both GCC 15.3 and 16.2.
+Build C only.
+
+'''<code>Error: file was compiled for the 430 ISA but the 430X ISA is selected</code>.'''
+The CPU options of different files or libraries don't match. Use the same
+<code>-mcpu</code>/<code>-mlarge</code> options for every compile and link command.
+
+'''A step failed halfway.''' Fix the cause, delete that step's build directory
+(<code>rm -rf $WORK/build-…</code>) and start the step again from <code>configure</code>. For a
+failure in the docs only (<code>MAKEINFO</code>), simply re-running <code>make</code> with the
+missing option is enough.
+
+== 10. Clean up ==
+
+Once <code>make install</code> of the final GCC has succeeded, the work directory is no
+longer needed:
+
+<pre>
+rm -rf $WORK
+</pre>
+
+The installed toolchain lives in:
+
+* <code>$PREFIX/bin/msp430-elf-*</code>: the programs
+* <code>$PREFIX/msp430-elf/</code>: newlib headers, libraries, linker scripts
+* <code>$PREFIX/lib/gcc/msp430-elf/</code> and <code>$PREFIX/libexec/gcc/msp430-elf/</code>: compiler internals
